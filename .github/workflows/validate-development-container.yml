@@ -1,0 +1,77 @@
+name: Validate development container
+
+on:
+  push:
+    branches:
+      - validation/development-container-5081d1a2
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify application source
+        shell: bash
+        run: |
+          expected=533d7db17e82907fcb403742a12c03ab25a9f746
+          index=$(mktemp)
+          rm "$index"
+          GIT_INDEX_FILE="$index" git read-tree HEAD
+          GIT_INDEX_FILE="$index" git update-index --force-remove .github/workflows/validate-development-container.yml
+          actual=$(GIT_INDEX_FILE="$index" git write-tree)
+          rm "$index"
+          echo "Application source tree: $actual"
+          test "$actual" = "$expected"
+          test ! -e node_modules
+          test ! -e .data
+          docker info --format 'Docker {{.ServerVersion}}'
+
+      - name: Create development container
+        shell: bash
+        run: |
+          docker run --name caldova-validation-cli \
+            -v /usr/bin/docker:/usr/local/bin/docker:ro \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            -w "$GITHUB_WORKSPACE" \
+            mcr.microsoft.com/devcontainers/javascript-node:5-24-bookworm \
+            sh -lc 'chown -R node:node "$PWD" && npx --yes @devcontainers/cli@0.92.0 up --workspace-folder "$PWD" --id-label caldova.validation=development-container --log-format json'
+          container=$(docker ps -q --filter label=caldova.validation=development-container)
+          test -n "$container"
+          workspace=$(docker inspect "$container" --format '{{range .Mounts}}{{if eq .Source "'"$GITHUB_WORKSPACE"'"}}{{.Destination}}{{end}}{{end}}')
+          test -n "$workspace"
+          echo "VALIDATION_CONTAINER=$container" >> "$GITHUB_ENV"
+          echo "VALIDATION_WORKSPACE=$workspace" >> "$GITHUB_ENV"
+          docker exec -u node "$container" sh -lc 'node --version && npm --version && gh --version'
+
+      - name: Lint
+        run: docker exec -u node -w "$VALIDATION_WORKSPACE" "$VALIDATION_CONTAINER" npm run lint
+
+      - name: Type check
+        run: docker exec -u node -w "$VALIDATION_WORKSPACE" "$VALIDATION_CONTAINER" npm run typecheck
+
+      - name: Unit tests
+        run: docker exec -u node -w "$VALIDATION_WORKSPACE" "$VALIDATION_CONTAINER" npm run test:unit
+
+      - name: Production build
+        run: docker exec -u node -w "$VALIDATION_WORKSPACE" "$VALIDATION_CONTAINER" npm run build
+
+      - name: Chromium end-to-end tests
+        run: docker exec -u node -w "$VALIDATION_WORKSPACE" "$VALIDATION_CONTAINER" npm run test:e2e
+
+      - name: Clean up containers
+        if: always()
+        shell: bash
+        run: |
+          container=$(docker ps -aq --filter label=caldova.validation=development-container)
+          if test -n "$container"; then
+            docker rm -f "$container"
+          fi
+          if docker container inspect caldova-validation-cli >/dev/null 2>&1; then
+            docker rm -f caldova-validation-cli
+          fi
